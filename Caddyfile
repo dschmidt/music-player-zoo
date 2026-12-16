@@ -1,0 +1,56 @@
+{
+	auto_https off
+	admin off
+}
+
+(proxy) {
+	reverse_proxy {args[0]}
+}
+
+http://localhost:{$HTTP_PORT}, http://127.0.0.1:{$HTTP_PORT} {
+	root * /srv/index
+	file_server
+}
+
+http://navidrome.localhost:{$HTTP_PORT} {
+	import proxy navidrome:4533
+}
+
+http://nextcloud.localhost:{$HTTP_PORT} {
+	request_body {
+		max_size 1GB
+	}
+	import proxy nextcloud:80
+}
+
+http://owncloud.localhost:{$HTTP_PORT} {
+	import proxy owncloud:8080
+}
+
+http://aonsoku.localhost:{$HTTP_PORT} {
+	import proxy aonsoku:8080
+}
+
+http://feishin.localhost:{$HTTP_PORT} {
+	import proxy feishin:9180
+}
+
+http://refix.localhost:{$HTTP_PORT} {
+	import proxy refix:80
+}
+
+http://airdrome.localhost:{$HTTP_PORT} {
+	import proxy airdrome:80
+}
+
+http://mist.localhost:{$HTTP_PORT} {
+	import proxy mist:80
+}
+
+http://tinysub.localhost:{$HTTP_PORT} {
+	import proxy tinysub:8469
+}
+
+http://ampcast.localhost:{$HTTP_PORT} {
+	import proxy ampcast:8000
+}

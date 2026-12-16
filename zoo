@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")"
+
+port() {
+	local p
+	p=$(grep -s '^HTTP_PORT=' .env | cut -d= -f2-)
+	echo "${p:-8380}"
+}
+
+dc() { docker compose "$@"; }
+nd_get() {
+	local path=$1
+	shift
+	curl -fsS -H "Host: navidrome.localhost:$(port)" "$@" "http://127.0.0.1:$(port)$path"
+}
+nc_occ() { dc exec -T -u www-data nextcloud php occ "$@"; }
+oc_occ() { dc exec -T owncloud occ "$@"; }
+
+wait_installed() {
+	local name=$1 occ=$2
+	printf 'waiting for %s to finish installing' "$name"
+	for _ in $(seq 1 120); do
+		if $occ status --output=json 2>/dev/null | grep -q '"installed":true'; then
+			echo
+			return 0
+		fi
+		printf .
+		sleep 5
+	done
+	echo
+	echo "$name did not finish installing, check: docker compose logs $name" >&2
+	return 1
+}
+
+nc_php() { dc exec -T -u www-data nextcloud php "$@"; }
+oc_php() {
+	dc exec -T owncloud bash -c 'for f in /etc/entrypoint.d/*.sh; do source "$f"; done; exec setpriv --reuid=www-data --regid=www-data --init-groups php "$@"' php "$@"
+}
+
+add_subsonic_key() {
+	local php=$1 webroot=$2
+	$php -r '
+		require $argv[1] . "/lib/base.php";
+		$db = class_exists("\\OCP\\Server") ? \OCP\Server::get(\OCP\IDBConnection::class) : \OC::$server->getDatabaseConnection();
+		$hash = hash("sha256", "admin");
+		$found = $db->executeQuery("SELECT 1 FROM *PREFIX*music_ampache_users WHERE user_id = ? AND hash = ?", ["admin", $hash])->fetch();
+		if (!$found) {
+			$db->{method_exists($db, "executeStatement") ? "executeStatement" : "executeUpdate"}("INSERT INTO *PREFIX*music_ampache_users (user_id, description, hash) VALUES (?, ?, ?)", ["admin", "zoo", $hash]);
+		}
+	' "$webroot"
+}
+
+add_music_mount() {
+	local occ=$1
+	$occ config:system:set files_external_allow_create_new_local --type=boolean --value=true >/dev/null
+	if ! $occ files_external:list --output=json | grep -q '"mount_point":"\\/Music"'; then
+		$occ files_external:create /Music local null::null -c datadir=/music
+	fi
+}
+
+init_nextcloud() {
+	wait_installed nextcloud nc_occ
+	nc_occ app:install music || nc_occ app:enable music
+	nc_occ app:install audioplayer || nc_occ app:enable audioplayer
+	nc_occ app:enable files_external
+	add_music_mount nc_occ
+	nc_occ user:setting admin music path /Music
+	add_subsonic_key nc_php /var/www/html
+}
+
+init_owncloud() {
+	wait_installed owncloud oc_occ
+	oc_occ market:install music || oc_occ app:enable music
+	oc_occ app:enable files_external
+	oc_occ config:app:set core enable_external_storage --value=yes
+	add_music_mount oc_occ
+	oc_occ user:setting admin music path --value=/Music
+	add_subsonic_key oc_php /var/www/owncloud
+}
+
+cmd_up() {
+	[ -f .env ] || cp .env.example .env
+	dc up -d --build
+	init_nextcloud
+	init_owncloud
+	cmd_scan
+	echo
+	echo "ready: http://localhost:$(port)/"
+}
+
+cmd_music() {
+	local dir=${1:?usage: ./zoo music /path/to/music}
+	dir=$(realpath "$dir")
+	[ -d "$dir" ] || { echo "not a directory: $dir" >&2; exit 1; }
+	[ -f .env ] || cp .env.example .env
+	if grep -q '^MUSIC_DIR=' .env; then
+		sed -i "s|^MUSIC_DIR=.*|MUSIC_DIR=$dir|" .env
+	else
+		echo "MUSIC_DIR=$dir" >>.env
+	fi
+	dc up -d navidrome nextcloud owncloud
+	nc_occ music:reset-database admin
+	nc_occ audioplayer:reset admin
+	oc_occ music:reset-database admin
+	cmd_scan
+}
+
+cmd_scan() {
+	echo "scanning navidrome"
+	nd_get "/rest/startScan?u=admin&p=admin&v=1.16.1&c=zoo&f=json&fullScan=true" >/dev/null
+	while nd_get "/rest/getScanStatus?u=admin&p=admin&v=1.16.1&c=zoo&f=json" | grep -q '"scanning":true'; do sleep 1; done
+	local token
+	token=$(nd_get /auth/login -H 'Content-Type: application/json' -d '{"username":"admin","password":"admin"}' | sed -E 's/.*"token":"([^"]+)".*/\1/')
+	nd_get /api/missing -X DELETE -H "X-ND-Authorization: Bearer $token" >/dev/null
+	echo "scanning nextcloud"
+	nc_occ files:scan --path=/admin/files/Music
+	nc_occ music:scan --clean-obsolete admin
+	nc_occ audioplayer:scan admin
+	echo "scanning owncloud"
+	oc_occ files:scan --path=/admin/files/Music
+	oc_occ music:scan --clean-obsolete admin
+}
+
+cmd_screenshots() {
+	OWNER="$(id -u):$(id -g)" dc run --rm screenshots
+}
+
+cmd_gallery() {
+	SHOT_GALLERY_ONLY=1 cmd_screenshots
+}
+
+cmd_reset() {
+	dc down -v
+}
+
+case "${1:-}" in
+up) cmd_up ;;
+music) shift; cmd_music "$@" ;;
+scan) cmd_scan ;;
+screenshots) cmd_screenshots ;;
+gallery) cmd_gallery ;;
+down) dc down ;;
+reset) cmd_reset ;;
+*)
+	cat <<EOF
+usage: ./zoo <command>
+
+  up            start everything, install apps, scan
+  music <dir>   mount <dir> read-only as the music collection and rescan
+  scan          rescan the music collection in all servers
+  screenshots   capture every UI into screenshots/ and GALLERY.md
+                (SHOT_ONLY=aonsoku,mist limits the apps, SHOT_ALBUM / SHOT_ARTIST pick the album)
+  gallery       rebuild GALLERY.md from the existing screenshots
+  down          stop everything, keep data
+  reset         stop everything and delete all data volumes
+EOF
+	exit 1
+	;;
+esac

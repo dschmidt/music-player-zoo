@@ -1,0 +1,188 @@
+name: music-player-zoo
+
+x-navidrome-url: &navidrome-url http://navidrome.localhost:${HTTP_PORT:-8380}
+
+services:
+  caddy:
+    image: caddy:2.10-alpine
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${HTTP_PORT:-8380}:${HTTP_PORT:-8380}"
+    environment:
+      HTTP_PORT: ${HTTP_PORT:-8380}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./index:/srv/index:ro
+    networks:
+      default:
+        aliases:
+          - navidrome.localhost
+          - nextcloud.localhost
+          - owncloud.localhost
+          - aonsoku.localhost
+          - feishin.localhost
+          - refix.localhost
+          - airdrome.localhost
+          - mist.localhost
+          - tinysub.localhost
+          - ampcast.localhost
+
+  navidrome:
+    image: deluan/navidrome:0.65.0
+    restart: unless-stopped
+    environment:
+      ND_MUSICFOLDER: /music
+      ND_DATAFOLDER: /data
+      ND_DEVAUTOCREATEADMINPASSWORD: admin
+      ND_ENABLEINSIGHTSCOLLECTOR: "false"
+      ND_LOGLEVEL: info
+    volumes:
+      - navidrome:/data
+      - ${MUSIC_DIR:-./music}:/music:ro
+
+  nextcloud:
+    image: nextcloud:35.0.4-apache
+    restart: unless-stopped
+    environment:
+      SQLITE_DATABASE: nextcloud
+      NEXTCLOUD_ADMIN_USER: admin
+      NEXTCLOUD_ADMIN_PASSWORD: admin
+      NEXTCLOUD_TRUSTED_DOMAINS: nextcloud.localhost
+      OVERWRITECLIURL: http://nextcloud.localhost:${HTTP_PORT:-8380}
+    volumes:
+      - nextcloud:/var/www/html
+      - ${MUSIC_DIR:-./music}:/music:ro
+
+  owncloud:
+    image: owncloud/server:10.16.8
+    restart: unless-stopped
+    environment:
+      OWNCLOUD_DOMAIN: owncloud.localhost:${HTTP_PORT:-8380}
+      OWNCLOUD_TRUSTED_DOMAINS: owncloud.localhost
+      OWNCLOUD_DB_TYPE: mysql
+      OWNCLOUD_DB_HOST: owncloud-db
+      OWNCLOUD_DB_NAME: owncloud
+      OWNCLOUD_DB_USERNAME: owncloud
+      OWNCLOUD_DB_PASSWORD: owncloud
+      OWNCLOUD_ADMIN_USERNAME: admin
+      OWNCLOUD_ADMIN_PASSWORD: admin
+    depends_on:
+      - owncloud-db
+    volumes:
+      - owncloud:/mnt/data
+      - ${MUSIC_DIR:-./music}:/music:ro
+
+  owncloud-db:
+    image: mariadb:11.8
+    restart: unless-stopped
+    environment:
+      MARIADB_ROOT_PASSWORD: owncloud
+      MARIADB_DATABASE: owncloud
+      MARIADB_USER: owncloud
+      MARIADB_PASSWORD: owncloud
+    volumes:
+      - owncloud-db:/var/lib/mysql
+
+  aonsoku:
+    image: ghcr.io/victoralvesf/aonsoku:0.15.0
+    restart: unless-stopped
+    environment:
+      SERVER_URL: *navidrome-url
+      HIDE_SERVER: "true"
+      APP_USER: admin
+      APP_PASSWORD: admin
+      APP_AUTH_TYPE: token
+
+  feishin:
+    image: ghcr.io/jeffvli/feishin:1.17.0
+    restart: unless-stopped
+    environment:
+      SERVER_NAME: Navidrome
+      SERVER_TYPE: navidrome
+      SERVER_URL: *navidrome-url
+      SERVER_LOCK: "true"
+      ANALYTICS_DISABLED: "true"
+
+  refix:
+    image: tamland/airsonic-refix:sha-f5a14e3
+    restart: unless-stopped
+    environment:
+      SERVER_URL: *navidrome-url
+
+  airdrome:
+    image: h7p3ri0n/airdrome:7.0
+    restart: unless-stopped
+    environment:
+      SERVER_URL: *navidrome-url
+    volumes:
+      - ./config/airdrome/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+
+  mist:
+    image: ghcr.io/kusefiru/mist:0.4.1
+    restart: unless-stopped
+    volumes:
+      - ./config/mist/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./config/mist/zoo-preset.js:/zoo/zoo-preset.js:ro
+
+  tinysub:
+    build:
+      context: https://tangled.org/devins.page/tinysub.git#989ea63e2b8b52d62a4654bb98b52c180ba7c696
+      args:
+        VITE_TINYSUB_SERVER: *navidrome-url
+        VITE_TINYSUB_SERVER_LOCK: "true"
+        VITE_TINYSUB_USERNAME: admin
+        VITE_TINYSUB_PASSWORD: admin
+      dockerfile_inline: |
+        FROM node:24-alpine AS build
+        ARG VITE_TINYSUB_SERVER VITE_TINYSUB_SERVER_LOCK VITE_TINYSUB_USERNAME VITE_TINYSUB_PASSWORD
+        WORKDIR /app
+        COPY package*.json ./
+        RUN npm ci --no-audit --no-fund
+        COPY . .
+        RUN npm run build
+
+        FROM caddy:2-alpine
+        COPY Caddyfile /etc/caddy/Caddyfile
+        COPY --from=build /app/dist /srv
+        EXPOSE 8469
+    image: music-player-zoo/tinysub:989ea63
+    restart: unless-stopped
+
+  ampcast:
+    image: ghcr.io/rekkyrosso/ampcast:0.11.0
+    restart: unless-stopped
+    environment:
+      ENABLED_SERVICES: navidrome
+      STARTUP_SERVICES: navidrome
+      NAVIDROME_HOST: *navidrome-url
+      NAVIDROME_USER: admin
+      NAVIDROME_PASSWORD: admin
+
+  screenshots:
+    image: mcr.microsoft.com/playwright:v1.66.0-noble
+    profiles: [tools]
+    working_dir: /zoo/screenshots
+    environment:
+      HTTP_PORT: ${HTTP_PORT:-8380}
+      SHOT_ALBUM: ${SHOT_ALBUM:-}
+      SHOT_ARTIST: ${SHOT_ARTIST:-}
+      SHOT_ONLY: ${SHOT_ONLY:-}
+      SHOT_GALLERY_ONLY: ${SHOT_GALLERY_ONLY:-}
+      OWNER: ${OWNER:-}
+    command:
+      - sh
+      - -c
+      - |
+        npm ci --no-audit --no-fund --loglevel=error
+        node shoot.mjs; rc=$$?
+        [ -n "$$OWNER" ] && chown -R "$$OWNER" /zoo/screenshots /zoo/GALLERY.md
+        exit $$rc
+    volumes:
+      - .:/zoo
+      - /zoo/screenshots/node_modules
+
+volumes:
+  navidrome:
+  nextcloud:
+  owncloud:
+  owncloud-db:
